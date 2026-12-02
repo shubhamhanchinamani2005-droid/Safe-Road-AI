@@ -19,13 +19,17 @@ export default defineConfig({
       },
       workbox: {
         maximumFileSizeToCacheInBytes: 35 * 1024 * 1024,
-        globIgnores: ['**/*.wasm']
+        globIgnores: ['**/*.wasm', '**/*.onnx'],
+        cleanupOutdatedCaches: true,
+        clientsClaim: true,
+        skipWaiting: true
       },
       manifest: {
         name: 'SafeRoad AI',
         short_name: 'SafeRoad',
         description: 'Road hazard reporting and geofencing application',
         start_url: '/',
+        scope: '/',
         display: 'standalone',
         background_color: '#ffffff',
         theme_color: '#ffffff',
@@ -33,12 +37,14 @@ export default defineConfig({
           {
             src: 'icon-192x192.png',
             sizes: '192x192',
-            type: 'image/png'
+            type: 'image/png',
+            purpose: 'any maskable'
           },
           {
             src: 'icon-512x512.png',
             sizes: '512x512',
-            type: 'image/png'
+            type: 'image/png',
+            purpose: 'any maskable'
           }
         ]
       }
