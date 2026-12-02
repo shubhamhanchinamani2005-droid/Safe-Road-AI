@@ -17,6 +17,10 @@ export default defineConfig({
       devOptions: {
         enabled: true
       },
+      workbox: {
+        maximumFileSizeToCacheInBytes: 35 * 1024 * 1024,
+        globIgnores: ['**/*.wasm']
+      },
       manifest: {
         name: 'SafeRoad AI',
         short_name: 'SafeRoad',

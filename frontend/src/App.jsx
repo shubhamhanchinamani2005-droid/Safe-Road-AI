@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import ReportHazard from './pages/ReportHazard';
 import MunicipalDashboard from './pages/MunicipalDashboard';
 import { API_BASE_URL } from './config';
+import { initBrowserAI } from './utils/browserRoadDetector';
 import './index.css';
 
 // Haversine formula to compute distance in km
@@ -25,6 +26,7 @@ function App() {
   const [newPasswordInput, setNewPasswordInput] = useState('');
   const [loginError, setLoginError] = useState('');
   const [backendOnline, setBackendOnline] = useState(false);
+  const [aiReady, setAiReady] = useState(false);
   const [reports, setReports] = useState([]);
   const [userLocation, setUserLocation] = useState(null);
   const [activeAlerts, setActiveAlerts] = useState([]);
@@ -120,9 +122,14 @@ function App() {
     }
   };
 
-  // Wake up cloud servers (Render + Hugging Face Spaces) immediately on app open
+  // Wake up cloud backend and preload On-Device ONNX AI models immediately on app open
   useEffect(() => {
     fetch(`${API_BASE_URL}/health`).catch(() => {});
+    initBrowserAI()
+      .then((res) => {
+        if (res && res.yoloLoaded) setAiReady(true);
+      })
+      .catch((err) => console.warn('Browser AI preload failed:', err));
   }, []);
 
   // Fetch all reports to monitor the geofence 
@@ -271,9 +278,11 @@ function App() {
           <div className="flex justify-between h-16">
             <div className="flex items-center space-x-4">
               <div className="flex items-center space-x-2 mr-4">
-                <div className={`w-3 h-3 rounded-full ${backendOnline ? 'bg-green-500' : 'bg-amber-500 animate-pulse'}`}></div>
+                <div className={`w-3 h-3 rounded-full ${aiReady && backendOnline ? 'bg-green-500' : 'bg-amber-500 animate-pulse'}`}></div>
                 <span className="text-xs font-bold text-gray-500 uppercase tracking-tighter">
-                  {backendOnline ? 'Systems Active' : 'Waking up cloud AI servers...'}
+                  {aiReady
+                    ? (backendOnline ? 'AI Engine Ready (On-Device) • Systems Active' : 'AI Engine Ready (On-Device) • Waking Backend...')
+                    : 'Loading On-Device AI...'}
                 </span>
               </div>
               <span className="text-2xl font-black text-red-600 sm:text-transparent bg-clip-text bg-gradient-to-r from-red-600 to-yellow-500 cursor-pointer">

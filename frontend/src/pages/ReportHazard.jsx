@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import LiveRiskMap from '../components/LiveRiskMap';
 import { API_BASE_URL } from '../config';
+import { analyzeRoadImageInBrowser } from '../utils/browserRoadDetector';
 import exifr from 'exifr';
 
 // Haversine formula to compute distance in km
@@ -147,37 +148,24 @@ const ReportHazard = ({ userLocation, reports }) => {
                     setCompressedImage(base64Data);
 
                     try {
-                        const aiRes = await fetch(`${API_BASE_URL}/api/ai/analyze`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ image: base64Data }),
-                            signal: AbortSignal.timeout(30000) // 30s timeout
-                        });
+                        const valData = await analyzeRoadImageInBrowser(file);
+                        setAiVerification(valData);
+                        setAiScanError(false);
 
-                        if (aiRes.ok) {
-                            const valData = await aiRes.json();
-                            setAiVerification(valData);
-                            setAiScanError(false);
-
-                            // Auto-populate detected damage type and severity if verified
-                            if (valData.is_road_damage) {
-                                if (valData.damage_type && valData.damage_type !== 'None') {
-                                    setDamageType(valData.damage_type);
-                                }
-                                if (valData.severity && valData.severity !== 'None') {
-                                    setSeverity(valData.severity);
-                                }
-                            } else {
-                                setDamageType('Pothole');
-                                setSeverity('Medium');
+                        // Auto-populate detected damage type and severity if verified
+                        if (valData.is_road_damage) {
+                            if (valData.damage_type && valData.damage_type !== 'None') {
+                                setDamageType(valData.damage_type);
+                            }
+                            if (valData.severity && valData.severity !== 'None') {
+                                setSeverity(valData.severity);
                             }
                         } else {
-                            const errText = await aiRes.text().catch(() => '');
-                            console.warn(`AI analysis failed with status ${aiRes.status}:`, errText);
-                            setAiScanError(true);
+                            setDamageType('Pothole');
+                            setSeverity('Medium');
                         }
-                    } catch (netErr) {
-                        console.error("Failed to connect to AI analyzer:", netErr);
+                    } catch (aiErr) {
+                        console.error("On-device AI analysis failed:", aiErr);
                         setAiScanError(true);
                     } finally {
                         setIsAiScanning(false);
