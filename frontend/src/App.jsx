@@ -3,6 +3,7 @@ import ReportHazard from './pages/ReportHazard';
 import MunicipalDashboard from './pages/MunicipalDashboard';
 import { API_BASE_URL } from './config';
 import { initBrowserAI } from './utils/browserRoadDetector';
+import { showSafeNotification, requestSafeNotificationPermission } from './utils/notify';
 import './index.css';
 
 // Haversine formula to compute distance in km
@@ -35,9 +36,7 @@ function App() {
 
   // Request Notification Permissions on load
   useEffect(() => {
-    if ('Notification' in window && Notification.permission !== 'granted') {
-        Notification.requestPermission();
-    }
+    requestSafeNotificationPermission();
   }, []);
 
   const handleLogin = async (e) => {
@@ -205,8 +204,8 @@ function App() {
 
         // Push Notifications for newly detected nearby hazards
         const newAlerts = nearby.filter(alert => !notifiedHazards.has(alert._id));
-        if (newAlerts.length > 0 && 'Notification' in window && Notification.permission === 'granted') {
-            new Notification('⚠️ PROXIMITY ALERT', {
+        if (newAlerts.length > 0) {
+            showSafeNotification('⚠️ PROXIMITY ALERT', {
                 body: `You are within 500m of ${newAlerts.length} new hazard zone(s). Stay safe!`,
                 icon: '/icon-192x192.png'
             });
