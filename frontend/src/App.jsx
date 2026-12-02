@@ -122,14 +122,18 @@ function App() {
     }
   };
 
-  // Wake up cloud backend and preload On-Device ONNX AI models immediately on app open
+  // Wake up cloud backend and defer On-Device ONNX AI preload so UI paints immediately
   useEffect(() => {
     fetch(`${API_BASE_URL}/health`).catch(() => {});
-    initBrowserAI()
-      .then((res) => {
+    const timer = setTimeout(async () => {
+      try {
+        const res = await initBrowserAI();
         if (res && res.yoloLoaded) setAiReady(true);
-      })
-      .catch((err) => console.warn('Browser AI preload failed:', err));
+      } catch (err) {
+        console.warn('Browser AI preload failed:', err);
+      }
+    }, 1000);
+    return () => clearTimeout(timer);
   }, []);
 
   // Fetch all reports to monitor the geofence 

@@ -22,7 +22,26 @@ export default defineConfig({
         globIgnores: ['**/*.wasm', '**/*.onnx'],
         cleanupOutdatedCaches: true,
         clientsClaim: true,
-        skipWaiting: true
+        skipWaiting: true,
+        navigateFallback: null,
+        runtimeCaching: [
+          {
+            urlPattern: ({ request }) => request.mode === 'navigate' || request.destination === 'document',
+            handler: 'NetworkFirst',
+            options: {
+              cacheName: 'html-cache',
+              networkTimeoutSeconds: 5,
+            }
+          },
+          {
+            urlPattern: ({ url }) => url.pathname.startsWith('/api/') || url.pathname === '/health',
+            handler: 'NetworkFirst',
+            options: {
+              cacheName: 'api-cache',
+              networkTimeoutSeconds: 5,
+            }
+          }
+        ]
       },
       manifest: {
         name: 'SafeRoad AI',
