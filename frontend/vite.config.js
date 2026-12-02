@@ -5,6 +5,10 @@ import { VitePWA } from 'vite-plugin-pwa'
 
 // https://vite.dev/config/
 export default defineConfig({
+  server: {
+    host: true,
+    open: true,
+  },
   plugins: [
     tailwindcss(),
     react(),
@@ -17,6 +21,9 @@ export default defineConfig({
         name: 'SafeRoad AI',
         short_name: 'SafeRoad',
         description: 'Road hazard reporting and geofencing application',
+        start_url: '/',
+        display: 'standalone',
+        background_color: '#ffffff',
         theme_color: '#ffffff',
         icons: [
           {

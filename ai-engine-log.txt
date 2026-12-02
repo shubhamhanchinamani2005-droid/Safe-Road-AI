@@ -1,0 +1,6 @@
+Traceback (most recent call last):
+  File "E:\SafeRoadAI\ai-engine\app.py", line 7, in <module>
+    import road_detector
+  File "E:\SafeRoadAI\ai-engine\road_detector.py", line 7, in <module>
+    import cv2
+ModuleNotFoundError: No module named 'cv2'

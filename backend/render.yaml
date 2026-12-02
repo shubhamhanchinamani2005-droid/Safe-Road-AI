@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: saferoad-backend
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: MONGO_URI
+        sync: false
+      - key: AI_ENGINE_URL
+        sync: false

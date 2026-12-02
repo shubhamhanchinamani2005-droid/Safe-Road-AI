@@ -1,0 +1,32 @@
+# Dependencies & Virtual Environments
+node_modules/
+ai-engine/venv/
+venv/
+
+# Secrets & Environment Files
+.env
+backend/.env
+*.env.local
+
+# Raw Downloads & Training Scratch Artifacts
+raw_downloads/
+ai-engine/runs_yolo/
+ai-engine/_yolo_split/
+ai-engine/*.pt
+runs/
+
+# Build Outputs & Caches
+frontend/dist/
+frontend/dev-dist/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db
+
+# Explicitly keep trained AI models & class metadata
+!*.onnx
+!*.pkl
+!*.npz
+!ai-engine/imagenet_classes.json
+!ai-engine/road_yolo_classes.json
