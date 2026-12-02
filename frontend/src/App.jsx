@@ -121,6 +121,49 @@ function App() {
     }
   };
 
+  // Keep screen awake during hands-free driving mode (with automatic re-acquisition)
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('wakeLock' in navigator)) return;
+
+    let wakeLock = null;
+    let isDisposed = false;
+
+    const requestWakeLock = async () => {
+      try {
+        if (isDisposed || document.visibilityState !== 'visible') return;
+        const sentinel = await navigator.wakeLock.request('screen');
+        if (isDisposed) {
+          sentinel.release().catch(() => {});
+          return;
+        }
+        wakeLock = sentinel;
+        wakeLock.addEventListener('release', () => {
+          wakeLock = null;
+        });
+      } catch (err) {
+        console.warn('Screen Wake Lock request failed:', err);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && !wakeLock) {
+        requestWakeLock();
+      }
+    };
+
+    requestWakeLock();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      isDisposed = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (wakeLock) {
+        wakeLock.release().catch(() => {});
+        wakeLock = null;
+      }
+    };
+  }, []);
+
   // Wake up cloud backend and defer On-Device ONNX AI preload so UI paints immediately
   useEffect(() => {
     fetch(`${API_BASE_URL}/health`).catch(() => {});

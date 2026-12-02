@@ -28,9 +28,9 @@ function getDistKm(lat1, lon1, lat2, lon2) {
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-const MapUpdater = ({ userLocation, hazardLocation }) => {
+const MapUpdater = ({ userLocation, hazardLocation, followMe }) => {
   const map = useMap();
-  const [hasCentered, setHasCentered] = React.useState(false);
+  const [hasCentered, setHasCentered] = useState(false);
 
   // If a specific hazard was clicked to locate, smoothly fly to it
   useEffect(() => {
@@ -39,35 +39,46 @@ const MapUpdater = ({ userLocation, hazardLocation }) => {
     }
   }, [hazardLocation, map]);
 
+  // Smoothly center/pan the map whenever watchPosition updates userLocation while Follow Me is ON
   useEffect(() => {
-    if (!userLocation) return;
+    if (!userLocation || !followMe) return;
+    if (hazardLocation && hazardLocation.lat) return;
 
-    if (!hasCentered && (!hazardLocation || !hazardLocation.lat)) {
-      // First location — center immediately
-      map.flyTo([userLocation.lat, userLocation.lng], 15, { animate: true, duration: 1 });
+    if (!hasCentered) {
+      map.setView([userLocation.lat, userLocation.lng], Math.max(map.getZoom(), 15), { animate: true });
       setHasCentered(true);
-    } else if (hasCentered && (!hazardLocation || !hazardLocation.lat)) {
-      // Only re-center if user moved >200m from current map center
-      const center = map.getCenter();
-      const dist = getDistKm(center.lat, center.lng, userLocation.lat, userLocation.lng);
-      if (dist > 0.2) {
-        map.flyTo([userLocation.lat, userLocation.lng], map.getZoom(), { animate: true, duration: 1.5 });
-      }
+    } else {
+      map.panTo([userLocation.lat, userLocation.lng], { animate: true });
     }
-  }, [userLocation, map, hasCentered, hazardLocation]);
+  }, [userLocation, map, hasCentered, hazardLocation, followMe]);
+
   return null;
 };
 
 const LiveRiskMap = ({ defaultCenter = [40.7128, -74.0060], userLocation = null, hazardLocation = null, reports = [] }) => {
+  const [followMe, setFollowMe] = useState(true);
+
   return (
     <div className="w-full h-[500px] rounded-xl overflow-hidden shadow-2xl border border-gray-200 mt-6 z-0 relative">
+      <button
+        type="button"
+        onClick={() => setFollowMe(prev => !prev)}
+        className={`absolute top-3 right-3 z-[1000] px-3 py-1.5 rounded-lg text-xs font-bold shadow-md transition-colors cursor-pointer flex items-center gap-1.5 ${
+          followMe
+            ? 'bg-blue-600 text-white hover:bg-blue-700'
+            : 'bg-white/95 text-gray-700 border border-gray-300 hover:bg-gray-100'
+        }`}
+      >
+        <span className={`w-2 h-2 rounded-full ${followMe ? 'bg-green-300 animate-pulse' : 'bg-gray-400'}`}></span>
+        Follow Me: {followMe ? 'ON' : 'OFF'}
+      </button>
       <MapContainer center={userLocation ? [userLocation.lat, userLocation.lng] : defaultCenter} zoom={13} style={{ height: '100%', width: '100%' }}>
         <TileLayer
           url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
           attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
           maxZoom={19}
         />
-        <MapUpdater userLocation={userLocation} hazardLocation={hazardLocation} />
+        <MapUpdater userLocation={userLocation} hazardLocation={hazardLocation} followMe={followMe} />
         
         {userLocation && (
           <Marker position={[userLocation.lat, userLocation.lng]} icon={customIcon('blue')} zIndexOffset={1000}>
