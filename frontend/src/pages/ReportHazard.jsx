@@ -4,6 +4,71 @@ import { API_BASE_URL } from '../config';
 import { analyzeRoadImageInBrowser } from '../utils/browserRoadDetector';
 import exifr from 'exifr';
 
+function isValidGpsCoord(latVal, lngVal) {
+    return (
+        typeof latVal === 'number' &&
+        typeof lngVal === 'number' &&
+        Number.isFinite(latVal) &&
+        Number.isFinite(lngVal) &&
+        !(latVal === 0 && lngVal === 0) &&
+        Math.abs(latVal) <= 90 &&
+        Math.abs(lngVal) <= 180
+    );
+}
+
+function toDecimalDegrees(coord, ref) {
+    if (typeof coord === 'number' && Number.isFinite(coord)) {
+        const sign = (ref === 'S' || ref === 'W') ? -1 : 1;
+        return Math.abs(coord) * sign;
+    }
+    if (Array.isArray(coord) && coord.length >= 3) {
+        const [d, m, s] = coord.map(Number);
+        if ([d, m, s].every(Number.isFinite)) {
+            const val = Math.abs(d) + m / 60 + s / 3600;
+            const sign = (ref === 'S' || ref === 'W' || d < 0) ? -1 : 1;
+            return val * sign;
+        }
+    }
+    return null;
+}
+
+async function extractPhotoGpsFromBuffer(file) {
+    let buffer;
+    try {
+        buffer = await file.arrayBuffer();
+    } catch (err) {
+        console.warn('Failed to read file ArrayBuffer:', err);
+        return null;
+    }
+
+    try {
+        const gps = await exifr.gps(buffer);
+        if (gps && isValidGpsCoord(gps.latitude, gps.longitude)) {
+            return { latitude: gps.latitude, longitude: gps.longitude };
+        }
+    } catch (err) {
+        console.warn('exifr.gps(buffer) failed, trying exifr.parse:', err);
+    }
+
+    try {
+        const parsed = await exifr.parse(buffer, { gps: true, exif: true });
+        if (parsed) {
+            if (isValidGpsCoord(parsed.latitude, parsed.longitude)) {
+                return { latitude: parsed.latitude, longitude: parsed.longitude };
+            }
+            const latVal = toDecimalDegrees(parsed.GPSLatitude, parsed.GPSLatitudeRef);
+            const lngVal = toDecimalDegrees(parsed.GPSLongitude, parsed.GPSLongitudeRef);
+            if (isValidGpsCoord(latVal, lngVal)) {
+                return { latitude: latVal, longitude: lngVal };
+            }
+        }
+    } catch (err) {
+        console.warn('exifr.parse(buffer) fallback failed:', err);
+    }
+
+    return null;
+}
+
 // Haversine formula to compute distance in km
 function getDistanceFromLatLonInKm(lat1, lon1, lat2, lon2) {
     const R = 6371;
@@ -26,7 +91,6 @@ const ReportHazard = ({ userLocation, reports }) => {
     const [damageType, setDamageType] = useState('Pothole');
     const [severity, setSeverity] = useState('Medium');
     const [loading, setLoading] = useState(false);
-    const [isLocating, setIsLocating] = useState(false);
     const [message, setMessage] = useState('');
     const [locationMode, setLocationMode] = useState('Live Tracking');
     const [imageExifLoc, setImageExifLoc] = useState(null);
@@ -98,6 +162,13 @@ const ReportHazard = ({ userLocation, reports }) => {
     const handleImageChange = async (e) => {
         if (e.target.files && e.target.files[0]) {
             const file = e.target.files[0];
+            const isImageFile = file.type.startsWith('image/') || /\.(jpe?g|png|heic|webp)$/i.test(file.name || '');
+            if (!isImageFile) {
+                alert('Please select a valid image file (JPEG, PNG, HEIC, or WEBP).');
+                e.target.value = '';
+                return;
+            }
+
             setImage(file);
             setImagePreview(URL.createObjectURL(file));
             setAiVerification(null);
@@ -107,25 +178,20 @@ const ReportHazard = ({ userLocation, reports }) => {
             setDamageType('Pothole');
             setSeverity('Medium');
 
-            // 1. Extract GPS coordinates from image EXIF metadata
-            try {
-                const gps = await exifr.gps(file);
-                if (gps && typeof gps.latitude === 'number' && typeof gps.longitude === 'number') {
-                    console.log("EXIF GPS Metadata extracted:", gps);
-                    setLat(gps.latitude);
-                    setLng(gps.longitude);
-                    setImageExifLoc({
-                        status: 'Verified',
-                        lat: gps.latitude.toFixed(6),
-                        lng: gps.longitude.toFixed(6)
-                    });
-                    setLocationMode('Photo Metadata');
-                } else {
-                    console.log("No GPS coordinates found in image EXIF.");
-                    setImageExifLoc({ status: 'None' });
-                }
-            } catch (err) {
-                console.error("Error reading GPS from image EXIF:", err);
+            // 1. Extract GPS coordinates from raw ArrayBuffer EXIF metadata (strictly no NaN or live-GPS fallback)
+            const gps = await extractPhotoGpsFromBuffer(file);
+            if (gps && isValidGpsCoord(gps.latitude, gps.longitude)) {
+                console.log("EXIF GPS Metadata extracted:", gps);
+                setLat(gps.latitude);
+                setLng(gps.longitude);
+                setImageExifLoc({
+                    status: 'Verified',
+                    lat: gps.latitude.toFixed(6),
+                    lng: gps.longitude.toFixed(6)
+                });
+                setLocationMode('Photo Metadata');
+            } else {
+                console.log("No valid GPS coordinates found in image EXIF.");
                 setImageExifLoc({ status: 'None' });
             }
 
@@ -207,6 +273,10 @@ const ReportHazard = ({ userLocation, reports }) => {
         // 3. 500m Proximity Check: User must be physically within 500m of the photo's GPS location
         const hazardLat = Number(imageExifLoc.lat);
         const hazardLng = Number(imageExifLoc.lng);
+        if (!isValidGpsCoord(hazardLat, hazardLng)) {
+            alert("❌ STRICT MODE REJECTION: Invalid GPS Metadata in photo. Please upload an original geotagged road photo.");
+            return;
+        }
         const distKm = getDistanceFromLatLonInKm(deviceLat, deviceLng, hazardLat, hazardLng);
         if (distKm > 0.5) {
             alert(`❌ PROXIMITY CHECK FAILED: You must be within 500m of the reported hazard to submit a report.\n\nYour current distance from the hazard location: ${(distKm * 1000).toFixed(0)}m.\n\nPlease take the photo on-site and submit from within the 500m hazard zone.`);
@@ -319,7 +389,7 @@ const ReportHazard = ({ userLocation, reports }) => {
                             </label>
                             <input
                                 type="file"
-                                accept="image/*"
+                                accept="*/*"
                                 onChange={handleImageChange}
                                 className="w-full text-sm text-gray-500 file:mr-4 file:cursor-pointer file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100"
                             />
