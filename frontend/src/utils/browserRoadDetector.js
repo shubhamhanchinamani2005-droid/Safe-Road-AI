@@ -16,6 +16,11 @@ const FOOTWEAR_KEYWORDS = ['shoe', 'sandal', 'running shoe'];
 
 const POTHOLE_CUE_KEYWORDS = ['manhole cover', 'pot', 'crater', 'cliff', 'stone wall', 'gravel'];
 
+const HUMAN_SELFIE_KEYWORDS = [
+  'person', 'man', 'woman', 'groom', 'scuba diver', 'jersey', 'sweatshirt',
+  'suit', 'wig', 'mask', 'sunglasses', 'lipstick',
+];
+
 const NON_ROAD_KEYWORDS = [
   'bunk bed', 'bed', 'four-poster bed', 'studio couch', 'couch', 'quilt', 'pillow',
   'wardrobe', 'closet', 'bookcase', 'chair', 'folding chair', 'rocking chair',
@@ -23,12 +28,11 @@ const NON_ROAD_KEYWORDS = [
   'radiator', 'backpack', 'bag', 'laptop', 'notebook computer', 'desktop computer',
   'monitor', 'screen', 'crt screen', 'television', 'keyboard', 'computer keyboard',
   'space bar', 'computer mouse', 'mobile phone', 'cellular telephone',
-  'hand-held computer', 'printer', 'remote control', 'person', 'man', 'woman',
-  'jersey', 'sweatshirt', 'jean', 'toilet', 'toilet seat',
+  'hand-held computer', 'printer', 'remote control', 'jean', 'toilet', 'toilet seat',
   'toilet paper', 'washbasin', 'bathtub', 'refrigerator', 'microwave',
   'coffee mug', 'water bottle', 'beer bottle', 'wine bottle', 'soda bottle',
   'pizza', 'hamburger', 'hot dog', 'tabby cat', 'persian cat', 'siamese cat',
-  'french bulldog', 'airedale terrier', 'sunglasses', 'wig', 'lipstick', 'mask',
+  'french bulldog', 'airedale terrier',
 ];
 
 let yoloSession = null;
@@ -155,13 +159,14 @@ function analyzeCanvasPixels(img) {
   const roiStartY = Math.floor(h * 0.30);
   const roiPx = (h - roiStartY) * w;
 
-  let skinPx = 0;
+  let earthTonePx = 0;
   let greenPx = 0;
   let bluePx = 0;
   let brightWhitePx = 0;
   let whitePaintRoiPx = 0;
   let yellowPaintRoiPx = 0;
 
+  const fullMarkerMask = new Uint8Array(totalPx);
   const roiLums = new Uint8Array(roiPx);
   const roiGreyMask = new Uint8Array(roiPx);
   const roiPaintMask = new Uint8Array(roiPx);
@@ -169,7 +174,8 @@ function analyzeCanvasPixels(img) {
 
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
-      const idx = (y * w + x) * 4;
+      const pFull = y * w + x;
+      const idx = pFull * 4;
       const r = data[idx];
       const g = data[idx + 1];
       const b = data[idx + 2];
@@ -184,11 +190,17 @@ function analyzeCanvasPixels(img) {
       if (g > r + 20 && g > b + 20 && lum > 35) greenPx++;
       if (b > r + 35 && b > g + 10 && sat > 70 && lum > 70) bluePx++;
 
-      // YCrCb skin chrominance approximation
-      const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-      const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
-      if (cr >= 133 && cr <= 173 && cb >= 77 && cb <= 127 && r > g && r > b && sat >= 35 && sat <= 190) {
-        skinPx++;
+      // Warm brown/red roadside soil & dry golden grass
+      if (r > g && r > b && sat >= 25 && sat <= 195 && lum >= 30 && lum <= 200) {
+        earthTonePx++;
+      }
+
+      // High-contrast man-made roadside marker/signboard colors (white, red, yellow)
+      const isMarkerWhite = lum > 200 && sat < 45 && delta < 35;
+      const isMarkerRed = r > 150 && g < 90 && b < 90;
+      const isMarkerYellow = r > 150 && g > 130 && b < 90 && (r - b) > 45;
+      if (y < Math.floor(h * 0.85) && (isMarkerWhite || isMarkerRed || isMarkerYellow)) {
+        fullMarkerMask[pFull] = 1;
       }
 
       if (y >= roiStartY) {
@@ -321,13 +333,26 @@ function analyzeCanvasPixels(img) {
     }
   }
 
+  // Count vertically aligned marker/post pixels
+  let verticalMarkerPx = 0;
+  const markerLimitY = Math.floor(h * 0.85);
+  for (let y = 1; y < markerLimitY - 1; y++) {
+    for (let x = 0; x < w; x++) {
+      const pFull = y * w + x;
+      if (fullMarkerMask[pFull] === 1 && fullMarkerMask[pFull - w] === 1 && fullMarkerMask[pFull + w] === 1) {
+        verticalMarkerPx++;
+      }
+    }
+  }
+
   const meanDarkLum = darkCavityPx > 0 ? darkDefectLumSum / darkCavityPx : roadMedian;
   const defectContrast = Math.max(0, Math.min(1, (roadMedian - meanDarkLum) / Math.max(40, roadMedian)));
 
   return {
     roiW: w,
     roiH,
-    skinRatio: skinPx / totalPx,
+    earthToneRatio: earthTonePx / totalPx,
+    verticalMarkerRatio: verticalMarkerPx / totalPx,
     greenRatio: greenPx / totalPx,
     blueRatio: bluePx / totalPx,
     brightWhiteRatio: brightWhitePx / totalPx,
@@ -348,9 +373,9 @@ function analyzeCanvasPixels(img) {
   };
 }
 
-async function checkMobileNetNonRoad(img, asphaltRatio = 0) {
+async function checkMobileNetNonRoad(img, px) {
   if (!mobilenetSession || imagenetClasses.length === 0) {
-    return { nonRoadObj: null, hasPotholeCue: false };
+    return { nonRoadObj: null, humanSelfieObj: null, hasPotholeCue: false };
   }
   const tensor = buildInputTensor224(img, true);
   const inputName = mobilenetSession.inputNames[0];
@@ -368,17 +393,44 @@ async function checkMobileNetNonRoad(img, asphaltRatio = 0) {
     return POTHOLE_CUE_KEYWORDS.some((kw) => low.includes(kw));
   });
 
+  const hasOutdoorStructure =
+    px.asphaltRatio >= 0.12 || (px.greenRatio + px.earthToneRatio) >= 0.25;
+
+  const isHumanLabel = (low) => HUMAN_SELFIE_KEYWORDS.some((kw) => low.includes(kw));
   const isMatchedNonRoad = (low) => {
     if (NON_ROAD_KEYWORDS.some((kw) => low.includes(kw))) return true;
     // Allow minor shoe/sandal edge when photographing downward at real asphalt (>= 45%)
-    if (asphaltRatio < 0.45 && FOOTWEAR_KEYWORDS.some((kw) => low.includes(kw))) return true;
+    if (px.asphaltRatio < 0.45 && FOOTWEAR_KEYWORDS.some((kw) => low.includes(kw))) return true;
     return false;
   };
 
   const top1 = top5[0];
   const top1Lower = top1.label.toLowerCase();
+
+  // Only reject as human/selfie if MobileNetV2 predicts human/face/clothing AND image lacks outdoor road/roadside structure
+  let humanSelfieObj = null;
+  if (!hasOutdoorStructure) {
+    if (top1.p >= 0.20 && isHumanLabel(top1Lower)) {
+      humanSelfieObj = top1.label;
+    } else {
+      let humanSum = 0;
+      let firstHuman = null;
+      for (const item of top5) {
+        const low = item.label.toLowerCase();
+        if (isHumanLabel(low)) {
+          humanSum += item.p;
+          if (!firstHuman) firstHuman = item.label;
+        }
+      }
+      if (humanSum >= 0.35 && firstHuman) humanSelfieObj = firstHuman;
+    }
+  }
+  if (humanSelfieObj) {
+    return { nonRoadObj: null, humanSelfieObj, hasPotholeCue };
+  }
+
   if (top1.p >= 0.12 && isMatchedNonRoad(top1Lower)) {
-    return { nonRoadObj: top1.label, hasPotholeCue };
+    return { nonRoadObj: top1.label, humanSelfieObj: null, hasPotholeCue };
   }
 
   let sum = 0;
@@ -390,8 +442,8 @@ async function checkMobileNetNonRoad(img, asphaltRatio = 0) {
       if (!firstMatch) firstMatch = item.label;
     }
   }
-  if (sum >= 0.22 && firstMatch) return { nonRoadObj: firstMatch, hasPotholeCue };
-  return { nonRoadObj: null, hasPotholeCue };
+  if (sum >= 0.22 && firstMatch) return { nonRoadObj: firstMatch, humanSelfieObj: null, hasPotholeCue };
+  return { nonRoadObj: null, humanSelfieObj: null, hasPotholeCue };
 }
 
 export async function analyzeRoadImageInBrowser(imageFile) {
@@ -399,8 +451,24 @@ export async function analyzeRoadImageInBrowser(imageFile) {
   const img = await loadImageElement(imageFile);
   const px = analyzeCanvasPixels(img);
 
-  // 1. MobileNetV2 non-road / indoor object filter (never overridden by YOLO)
-  const { nonRoadObj, hasPotholeCue } = await checkMobileNetNonRoad(img, px.asphaltRatio);
+  // 1. MobileNetV2 human/selfie & non-road / indoor object filter
+  const { nonRoadObj, humanSelfieObj, hasPotholeCue } = await checkMobileNetNonRoad(img, px);
+  if (humanSelfieObj) {
+    const reason = 'Photo Rejected: Human subject or selfie detected. Please photograph the road hazard.';
+    return {
+      is_road_damage: false,
+      damage_type: 'None',
+      severity: 'None',
+      confidence: 0.94,
+      reason,
+      rejection_reason: reason,
+      analysis_details: reason,
+      metrics: {
+        asphalt_ratio: Number(px.asphaltRatio.toFixed(3)),
+        detected_class: humanSelfieObj,
+      },
+    };
+  }
   if (nonRoadObj) {
     const reason = `Non-road / indoor scene detected (${nonRoadObj}) — please upload a photo of a damaged road or street sign`;
     return {
@@ -433,11 +501,7 @@ export async function analyzeRoadImageInBrowser(imageFile) {
     };
   }
 
-  // 2. Geometric & color non-road filters
-  if (px.skinRatio >= 0.22 && px.asphaltRatio < 0.35) {
-    const reason = 'Photo Rejected: Human subject or selfie detected. Please photograph the road hazard.';
-    return { is_road_damage: false, damage_type: 'None', severity: 'None', confidence: 0.94, reason, rejection_reason: reason, analysis_details: reason, metrics: {} };
-  }
+  // 3. Geometric & color non-road filters (warm soil/dry grass are NOT rejected as human skin)
   if (px.greenRatio > 0.60) {
     const reason = 'Photo Rejected: Excessive vegetation detected. Please photograph the road surface.';
     return { is_road_damage: false, damage_type: 'None', severity: 'None', confidence: 0.92, reason, rejection_reason: reason, analysis_details: reason, metrics: {} };
@@ -498,9 +562,13 @@ export async function analyzeRoadImageInBrowser(imageFile) {
     };
   }
 
+  const hasRoadsideContext =
+    px.asphaltRatio >= 0.12 && (px.greenRatio + px.earthToneRatio) >= 0.25;
+
   // Strict outdoor context validation for Broken Sign
   if (bestType === 'Broken Sign') {
-    const hasOutdoorContext = px.blueRatio >= 0.04 || px.greenRatio >= 0.05 || px.asphaltRatio >= 0.12;
+    const hasOutdoorContext =
+      hasRoadsideContext || px.blueRatio >= 0.04 || px.greenRatio >= 0.05 || px.asphaltRatio >= 0.12;
     if (!hasOutdoorContext) {
       const reason = 'Non-road / indoor scene detected — please upload an outdoor photo of a damaged road or street sign';
       return {
@@ -516,7 +584,7 @@ export async function analyzeRoadImageInBrowser(imageFile) {
     }
   }
 
-  if (px.asphaltRatio < 0.16 && bestType !== 'Broken Sign') {
+  if (px.asphaltRatio < 0.16 && !hasRoadsideContext && bestType !== 'Broken Sign') {
     const reason = 'No Road Surface Detected: The photo does not show a road or pavement surface.';
     return {
       is_road_damage: false,
@@ -528,6 +596,18 @@ export async function analyzeRoadImageInBrowser(imageFile) {
       analysis_details: reason,
       metrics: { asphalt_ratio: Number(px.asphaltRatio.toFixed(3)) },
     };
+  }
+
+  // Roadside reflector posts / signboards on narrower asphalt + soil/grass
+  if (
+    hasRoadsideContext &&
+    px.verticalMarkerRatio >= 0.015 &&
+    px.defectCoverageRatio < 0.10 &&
+    (probsMap['Pothole'] || 0) < 0.55 &&
+    (probsMap['Cracked Road'] || 0) < 0.55
+  ) {
+    bestType = 'Broken Sign';
+    bestProb = Math.max(probsMap['Broken Sign'] || 0, 0.62);
   }
 
   // Spatial morphology classification: Pothole (circular/basin) vs Cracked Road (elongated/linear)
