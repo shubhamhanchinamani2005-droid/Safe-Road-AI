@@ -12,6 +12,10 @@ const YOLO_LABEL_MAP = {
   normal_road: 'Normal Road',
 };
 
+const FOOTWEAR_KEYWORDS = ['shoe', 'sandal', 'running shoe'];
+
+const POTHOLE_CUE_KEYWORDS = ['manhole cover', 'pot', 'crater', 'cliff', 'stone wall', 'gravel'];
+
 const NON_ROAD_KEYWORDS = [
   'bunk bed', 'bed', 'four-poster bed', 'studio couch', 'couch', 'quilt', 'pillow',
   'wardrobe', 'closet', 'bookcase', 'chair', 'folding chair', 'rocking chair',
@@ -20,7 +24,7 @@ const NON_ROAD_KEYWORDS = [
   'monitor', 'screen', 'crt screen', 'television', 'keyboard', 'computer keyboard',
   'space bar', 'computer mouse', 'mobile phone', 'cellular telephone',
   'hand-held computer', 'printer', 'remote control', 'person', 'man', 'woman',
-  'jersey', 'sweatshirt', 'jean', 'shoe', 'sandal', 'toilet', 'toilet seat',
+  'jersey', 'sweatshirt', 'jean', 'toilet', 'toilet seat',
   'toilet paper', 'washbasin', 'bathtub', 'refrigerator', 'microwave',
   'coffee mug', 'water bottle', 'beer bottle', 'wine bottle', 'soda bottle',
   'pizza', 'hamburger', 'hot dog', 'tabby cat', 'persian cat', 'siamese cat',
@@ -160,6 +164,7 @@ function analyzeCanvasPixels(img) {
 
   const roiLums = new Uint8Array(roiPx);
   const roiGreyMask = new Uint8Array(roiPx);
+  const roiPaintMask = new Uint8Array(roiPx);
   let roiIdx = 0;
 
   for (let y = 0; y < h; y++) {
@@ -191,13 +196,12 @@ function analyzeCanvasPixels(img) {
         if (sat < 75 && lum > 15 && lum < 205 && delta < 45) {
           roiGreyMask[roiIdx] = 1;
         }
+        const isBrightWhite = lum > 175 && sat < 50 && delta < 35;
+        const isYellowLine = r > 140 && g > 120 && b < 105 && (r - b) > 40;
+        if (isBrightWhite) whitePaintRoiPx++;
+        if (isYellowLine) yellowPaintRoiPx++;
+        if (isBrightWhite || isYellowLine) roiPaintMask[roiIdx] = 1;
         roiIdx++;
-        if (lum > 165 && sat < 60 && delta < 40) {
-          whitePaintRoiPx++;
-        }
-        if (r > 130 && g > 110 && b < 110 && (r - b) > 35) {
-          yellowPaintRoiPx++;
-        }
       }
     }
   }
@@ -209,16 +213,39 @@ function analyzeCanvasPixels(img) {
   let asphaltRoiPx = 0;
   let smoothGreyRoiPx = 0;
   let darkCavityPx = 0;
+  let darkDefectLumSum = 0;
   let edgePx = 0;
+  let defectCount = 0;
+  let paintStripePx = 0;
   const roiH = h - roiStartY;
+  const defectMask = new Uint8Array(roiPx);
+
   for (let y = 1; y < roiH - 1; y++) {
     for (let x = 1; x < w - 1; x++) {
       const p = y * w + x;
-      if (roiLums[p] < roadMedian - 26) darkCavityPx++;
+      const isDark = roiLums[p] < roadMedian - 24;
+      if (isDark) {
+        darkCavityPx++;
+        darkDefectLumSum += roiLums[p];
+      }
       const gx = Math.abs(roiLums[p + 1] - roiLums[p - 1]);
       const gy = Math.abs(roiLums[p + w] - roiLums[p - w]);
       const localGrad = gx + gy;
       if (localGrad > 45) edgePx++;
+
+      if (isDark || localGrad > 55) {
+        defectMask[p] = 1;
+        defectCount++;
+      }
+
+      // Linear painted stripe check: require continuous horizontal or vertical paint alignment
+      if (roiPaintMask[p] === 1) {
+        const horizRun = roiPaintMask[p - 1] === 1 && roiPaintMask[p + 1] === 1;
+        const vertRun = roiPaintMask[p - w] === 1 && roiPaintMask[p + w] === 1;
+        if (horizRun || vertRun) {
+          paintStripePx++;
+        }
+      }
 
       // Require granular stone/aggregate micro-texture before counting grey pixels as road asphalt
       if (roiGreyMask[p] === 1) {
@@ -231,7 +258,75 @@ function analyzeCanvasPixels(img) {
     }
   }
 
+  // Connected-component spatial morphology on defectMask
+  const visited = new Uint8Array(roiPx);
+  const queue = new Int32Array(roiPx);
+  let largestArea = 0;
+  let largestFillRatio = 0;
+  let largestCompactness = 0;
+  let largestAspectRatio = 1;
+  let largestBboxW = 0;
+  let largestBboxH = 0;
+
+  for (let start = 0; start < roiPx; start++) {
+    if (defectMask[start] !== 1 || visited[start] === 1) continue;
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    visited[start] = 1;
+
+    let area = 0;
+    let perimeter = 0;
+    let minX = w;
+    let maxX = 0;
+    let minY = roiH;
+    let maxY = 0;
+
+    while (head < tail) {
+      const curr = queue[head++];
+      area++;
+      const cy = Math.floor(curr / w);
+      const cx = curr - cy * w;
+      if (cx < minX) minX = cx;
+      if (cx > maxX) maxX = cx;
+      if (cy < minY) minY = cy;
+      if (cy > maxY) maxY = cy;
+
+      const nbs = [
+        cx > 0 ? curr - 1 : -1,
+        cx < w - 1 ? curr + 1 : -1,
+        cy > 0 ? curr - w : -1,
+        cy < roiH - 1 ? curr + w : -1,
+      ];
+      let isBoundary = false;
+      for (let i = 0; i < 4; i++) {
+        const nb = nbs[i];
+        if (nb < 0 || defectMask[nb] !== 1) {
+          isBoundary = true;
+        } else if (visited[nb] === 0) {
+          visited[nb] = 1;
+          queue[tail++] = nb;
+        }
+      }
+      if (isBoundary) perimeter++;
+    }
+
+    if (area >= 12 && area > largestArea) {
+      largestArea = area;
+      largestBboxW = maxX - minX + 1;
+      largestBboxH = maxY - minY + 1;
+      largestFillRatio = area / Math.max(1, largestBboxW * largestBboxH);
+      largestCompactness = (4 * Math.PI * area) / Math.max(1, perimeter * perimeter);
+      largestAspectRatio = Math.max(largestBboxW / Math.max(1, largestBboxH), largestBboxH / Math.max(1, largestBboxW));
+    }
+  }
+
+  const meanDarkLum = darkCavityPx > 0 ? darkDefectLumSum / darkCavityPx : roadMedian;
+  const defectContrast = Math.max(0, Math.min(1, (roadMedian - meanDarkLum) / Math.max(40, roadMedian)));
+
   return {
+    roiW: w,
+    roiH,
     skinRatio: skinPx / totalPx,
     greenRatio: greenPx / totalPx,
     blueRatio: bluePx / totalPx,
@@ -239,13 +334,24 @@ function analyzeCanvasPixels(img) {
     asphaltRatio: asphaltRoiPx / Math.max(1, roiPx),
     smoothGreyRatio: smoothGreyRoiPx / Math.max(1, roiPx),
     paintRatio: (whitePaintRoiPx + yellowPaintRoiPx) / Math.max(1, roiPx),
+    paintStripeRatio: paintStripePx / Math.max(1, roiPx),
     darkCavityRatio: darkCavityPx / Math.max(1, roiPx),
     crackDensity: edgePx / Math.max(1, roiPx),
+    defectCoverageRatio: defectCount / Math.max(1, roiPx),
+    defectContrast,
+    largestArea,
+    largestFillRatio,
+    largestCompactness,
+    largestAspectRatio,
+    largestBboxW,
+    largestBboxH,
   };
 }
 
-async function checkMobileNetNonRoad(img) {
-  if (!mobilenetSession || imagenetClasses.length === 0) return null;
+async function checkMobileNetNonRoad(img, asphaltRatio = 0) {
+  if (!mobilenetSession || imagenetClasses.length === 0) {
+    return { nonRoadObj: null, hasPotholeCue: false };
+  }
   const tensor = buildInputTensor224(img, true);
   const inputName = mobilenetSession.inputNames[0];
   const outputs = await mobilenetSession.run({ [inputName]: tensor });
@@ -257,23 +363,35 @@ async function checkMobileNetNonRoad(img) {
     .sort((a, b) => b.p - a.p)
     .slice(0, 5);
 
+  const hasPotholeCue = top5.some((item) => {
+    const low = item.label.toLowerCase();
+    return POTHOLE_CUE_KEYWORDS.some((kw) => low.includes(kw));
+  });
+
+  const isMatchedNonRoad = (low) => {
+    if (NON_ROAD_KEYWORDS.some((kw) => low.includes(kw))) return true;
+    // Allow minor shoe/sandal edge when photographing downward at real asphalt (>= 45%)
+    if (asphaltRatio < 0.45 && FOOTWEAR_KEYWORDS.some((kw) => low.includes(kw))) return true;
+    return false;
+  };
+
   const top1 = top5[0];
   const top1Lower = top1.label.toLowerCase();
-  if (top1.p >= 0.12 && NON_ROAD_KEYWORDS.some((kw) => top1Lower.includes(kw))) {
-    return top1.label;
+  if (top1.p >= 0.12 && isMatchedNonRoad(top1Lower)) {
+    return { nonRoadObj: top1.label, hasPotholeCue };
   }
 
   let sum = 0;
   let firstMatch = null;
   for (const item of top5) {
     const low = item.label.toLowerCase();
-    if (NON_ROAD_KEYWORDS.some((kw) => low.includes(kw))) {
+    if (isMatchedNonRoad(low)) {
       sum += item.p;
       if (!firstMatch) firstMatch = item.label;
     }
   }
-  if (sum >= 0.22 && firstMatch) return firstMatch;
-  return null;
+  if (sum >= 0.22 && firstMatch) return { nonRoadObj: firstMatch, hasPotholeCue };
+  return { nonRoadObj: null, hasPotholeCue };
 }
 
 export async function analyzeRoadImageInBrowser(imageFile) {
@@ -282,7 +400,7 @@ export async function analyzeRoadImageInBrowser(imageFile) {
   const px = analyzeCanvasPixels(img);
 
   // 1. MobileNetV2 non-road / indoor object filter (never overridden by YOLO)
-  const nonRoadObj = await checkMobileNetNonRoad(img);
+  const { nonRoadObj, hasPotholeCue } = await checkMobileNetNonRoad(img, px.asphaltRatio);
   if (nonRoadObj) {
     const reason = `Non-road / indoor scene detected (${nonRoadObj}) — please upload a photo of a damaged road or street sign`;
     return {
@@ -353,8 +471,9 @@ export async function analyzeRoadImageInBrowser(imageFile) {
     probsMap[displayName] = Number(probs[idx] || 0);
   });
 
-  // Refine Cracked Road vs Faded Lane Markings using Canvas paint contrast & crack density
-  if (px.paintRatio >= 0.008 && px.crackDensity < 0.08 && (probsMap['Cracked Road'] || 0) < 0.75) {
+  // Refine Faded Lane Markings vs Pothole vs Cracked Road using painted stripe geometry + spatial morphology
+  const hasPaintedStripe = px.paintStripeRatio >= 0.012 && px.darkCavityRatio < 0.12;
+  if (hasPaintedStripe && px.crackDensity < 0.08 && (probsMap['Cracked Road'] || 0) < 0.75) {
     const shift = (probsMap['Cracked Road'] || 0) * 0.60;
     probsMap['Cracked Road'] = (probsMap['Cracked Road'] || 0) - shift;
     probsMap['Faded Lane Markings'] = (probsMap['Faded Lane Markings'] || 0) + shift;
@@ -363,7 +482,7 @@ export async function analyzeRoadImageInBrowser(imageFile) {
   const normalProb = probsMap['Normal Road'] || 0;
   const damageEntries = Object.entries(probsMap).filter(([k]) => k !== 'Normal Road');
   damageEntries.sort((a, b) => b[1] - a[1]);
-  const [bestType, bestProb] = damageEntries[0];
+  let [bestType, bestProb] = damageEntries[0];
 
   if (normalProb > 0.70 || normalProb >= bestProb) {
     const reason = 'Undamaged Road Surface: Road pavement was detected, but no road damage was found.';
@@ -411,25 +530,69 @@ export async function analyzeRoadImageInBrowser(imageFile) {
     };
   }
 
-  // 4. Physical Severity & Size estimation
+  // Spatial morphology classification: Pothole (circular/basin) vs Cracked Road (elongated/linear)
+  const isBasinShape =
+    hasPotholeCue ||
+    (px.largestFillRatio >= 0.36 && Math.min(px.largestBboxW, px.largestBboxH) >= px.roiW * 0.10) ||
+    (px.largestCompactness >= 0.12 && px.darkCavityRatio >= 0.06);
+  const isLinearFracture =
+    px.largestAspectRatio >= 2.4 ||
+    (px.largestFillRatio < 0.34 && px.crackDensity >= 0.04);
+
+  let morphologyBonus = 0;
+
+  // Do NOT allow Faded Lane Markings on bare asphalt or dark cracks without painted lane stripe geometry
+  if (bestType === 'Faded Lane Markings' && !hasPaintedStripe) {
+    const potholeScore = (probsMap['Pothole'] || 0) + (isBasinShape ? 0.25 : 0);
+    const crackScore = (probsMap['Cracked Road'] || 0) + (isLinearFracture ? 0.25 : 0);
+    if (potholeScore >= crackScore && (isBasinShape || px.darkCavityRatio >= 0.04)) {
+      bestType = 'Pothole';
+      bestProb = Math.max(probsMap['Pothole'] || 0, 0.58);
+      morphologyBonus = 0.12;
+    } else {
+      bestType = 'Cracked Road';
+      bestProb = Math.max(probsMap['Cracked Road'] || 0, 0.58);
+      morphologyBonus = 0.12;
+    }
+  } else if (bestType === 'Pothole' || bestType === 'Cracked Road') {
+    if (isBasinShape && !isLinearFracture && (probsMap['Pothole'] || 0) >= 0.15) {
+      bestType = 'Pothole';
+      morphologyBonus = 0.10;
+    } else if (isLinearFracture && !hasPotholeCue && (probsMap['Cracked Road'] || 0) >= 0.15) {
+      bestType = 'Cracked Road';
+      morphologyBonus = 0.10;
+    }
+  }
+
+  // 4. Physical Severity & Dynamic Size estimation
   let severity = 'Medium';
-  let estimatedSizeCm = 35.0;
+  let estimatedSizeCm = Number(Math.max(25, Math.min(25 + px.defectCoverageRatio * 480, 150)).toFixed(1));
 
   if (bestType === 'Pothole') {
-    estimatedSizeCm = Number(Math.max(15, Math.min(px.darkCavityRatio * 320, 120)).toFixed(1));
-    severity = (px.darkCavityRatio >= 0.14 || estimatedSizeCm >= 50) ? 'High' : (px.darkCavityRatio >= 0.05 ? 'Medium' : 'Low');
+    if (px.defectCoverageRatio >= 0.14 || (estimatedSizeCm >= 65 && px.defectContrast >= 0.25)) {
+      severity = 'High';
+    } else if (estimatedSizeCm >= 40 || px.defectCoverageRatio >= 0.05) {
+      severity = 'Medium';
+    } else {
+      severity = 'Low';
+    }
   } else if (bestType === 'Cracked Road') {
-    estimatedSizeCm = Number(Math.max(20, Math.min(px.crackDensity * 650, 200)).toFixed(1));
-    severity = (px.crackDensity >= 0.14 || estimatedSizeCm >= 95) ? 'High' : (px.crackDensity >= 0.05 ? 'Medium' : 'Low');
+    if (estimatedSizeCm >= 75 || (px.defectCoverageRatio >= 0.14 && px.crackDensity >= 0.08)) {
+      severity = 'High';
+    } else if (px.defectCoverageRatio >= 0.05 || estimatedSizeCm >= 40) {
+      severity = 'Medium';
+    } else {
+      severity = 'Low';
+    }
   } else if (bestType === 'Broken Sign') {
     estimatedSizeCm = 75.0;
     severity = bestProb >= 0.80 ? 'High' : 'Medium';
   } else {
-    estimatedSizeCm = Number(Math.max(30, (1 - Math.min(px.paintRatio * 10, 0.8)) * 150).toFixed(1));
-    severity = px.paintRatio < 0.015 ? 'High' : (px.paintRatio < 0.045 ? 'Medium' : 'Low');
+    estimatedSizeCm = Number(Math.max(30, (1 - Math.min(px.paintStripeRatio * 10, 0.8)) * 120).toFixed(1));
+    severity = 'Low';
   }
 
-  const confidence = Number(Math.min(Math.max(bestProb, 0.50), 0.99).toFixed(2));
+  const confidence = Number(Math.min(Math.max(bestProb + morphologyBonus, 0.55), 0.98).toFixed(2));
   const reason = `Verified Road Damage: ${bestType} (${severity} Severity, ${Math.round(confidence * 100)}% Confidence). On-Device AI.`;
 
   return {
