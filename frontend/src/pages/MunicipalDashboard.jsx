@@ -1,36 +1,34 @@
-import React, { useEffect, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import LiveRiskMap from '../components/LiveRiskMap';
 import { API_BASE_URL } from '../config';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Cell } from 'recharts';
+import { getRepairResources } from '../utils/repairResources';
+
+function getDistKm(lat1, lon1, lat2, lon2) {
+    const R = 6371;
+    const dLat = (lat2 - lat1) * (Math.PI / 180);
+    const dLon = (lon2 - lon1) * (Math.PI / 180);
+    const a = Math.sin(dLat / 2) ** 2 +
+        Math.cos(lat1 * (Math.PI / 180)) * Math.cos(lat2 * (Math.PI / 180)) *
+        Math.sin(dLon / 2) ** 2;
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
 
 const MunicipalDashboard = ({ userLocation = null, reports = [], setReports }) => {
     const [selectedImage, setSelectedImage] = useState(null);
+    const [resourceHazard, setResourceHazard] = useState(null);
+    const [copiedResources, setCopiedResources] = useState(false);
     const [focusedHazardLocation, setFocusedHazardLocation] = useState(null);
-    const [activeProximityAlerts, setActiveProximityAlerts] = useState([]);
-
-    // Calculate proximity to danger zones for municipal workers
-    useEffect(() => {
-        if (userLocation && userLocation.lat && userLocation.lng) {
-            const nearby = reports.filter(r => {
-                if (!r.location || !r.location.coordinates) return false;
-                if (r.status === 'Repaired' || r.status === 'Outdated') return false;
-                const [lng, lat] = [Number(r.location.coordinates[0]), Number(r.location.coordinates[1])];
-                const dist = getDistKm(userLocation.lat, userLocation.lng, lat, lng);
-                return dist <= 0.5; // Within 500m danger zone
-            });
-            setActiveProximityAlerts(nearby);
-        }
+    const activeProximityAlerts = useMemo(() => {
+        if (!userLocation || !userLocation.lat || !userLocation.lng) return [];
+        return reports.filter(r => {
+            if (!r.location || !r.location.coordinates) return false;
+            if (r.status === 'Repaired' || r.status === 'Outdated') return false;
+            const [lng, lat] = [Number(r.location.coordinates[0]), Number(r.location.coordinates[1])];
+            const dist = getDistKm(userLocation.lat, userLocation.lng, lat, lng);
+            return dist <= 0.5; // Within 500m danger zone
+        });
     }, [userLocation, reports]);
-
-    function getDistKm(lat1, lon1, lat2, lon2) {
-        const R = 6371;
-        const dLat = (lat2 - lat1) * (Math.PI / 180);
-        const dLon = (lon2 - lon1) * (Math.PI / 180);
-        const a = Math.sin(dLat / 2) ** 2 +
-            Math.cos(lat1 * (Math.PI / 180)) * Math.cos(lat2 * (Math.PI / 180)) *
-            Math.sin(dLon / 2) ** 2;
-        return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    }
 
     // Internal fetch removed; reports are passed as props from App.jsx
 
@@ -247,7 +245,7 @@ const MunicipalDashboard = ({ userLocation = null, reports = [], setReports }) =
                                         </span>
                                     </td>
                                     <td className="px-6 py-4">
-                                        <div className="flex gap-2">
+                                        <div className="flex flex-wrap gap-2">
                                             {r.location?.coordinates && (
                                                 <button 
                                                     type="button"
@@ -263,6 +261,7 @@ const MunicipalDashboard = ({ userLocation = null, reports = [], setReports }) =
                                                 </button>
                                             )}
                                             <button 
+                                                type="button"
                                                 onClick={() => setSelectedImage(r.image_url)}
                                                 className="text-blue-600 hover:text-blue-900 font-semibold text-xs uppercase tracking-wide cursor-pointer bg-blue-50 hover:bg-blue-100 border border-blue-200 px-3 py-1.5 rounded-md transition-colors shadow-sm"
                                             >
@@ -270,13 +269,25 @@ const MunicipalDashboard = ({ userLocation = null, reports = [], setReports }) =
                                             </button>
                                             {r.status !== 'Repaired' && (
                                                 <button 
+                                                    type="button"
                                                     onClick={() => handleRepair(r._id)}
                                                     className="text-green-600 hover:text-green-900 font-semibold text-xs uppercase tracking-wide cursor-pointer bg-green-50 hover:bg-green-100 border border-green-200 px-3 py-1.5 rounded-md transition-colors shadow-sm"
                                                 >
                                                     Mark Repaired
                                                 </button>
                                             )}
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setCopiedResources(false);
+                                                    setResourceHazard(r);
+                                                }}
+                                                className="text-amber-700 hover:text-amber-900 font-semibold text-xs uppercase tracking-wide cursor-pointer bg-amber-50 hover:bg-amber-100 border border-amber-200 px-3 py-1.5 rounded-md transition-colors shadow-sm inline-flex items-center gap-1"
+                                            >
+                                                <span>🛠️</span> Resources
+                                            </button>
                                             <button 
+                                                type="button"
                                                 onClick={() => handleDelete(r._id)}
                                                 className="text-red-600 hover:text-red-900 font-semibold text-xs uppercase tracking-wide cursor-pointer bg-red-50 hover:bg-red-100 border border-red-200 px-3 py-1.5 rounded-md transition-colors shadow-sm"
                                             >
@@ -327,6 +338,119 @@ const MunicipalDashboard = ({ userLocation = null, reports = [], setReports }) =
                     </div>
                 </div>
             )}
+
+            {/* Repair Resources Modal */}
+            {resourceHazard && (() => {
+                const res = getRepairResources(resourceHazard);
+                const locLat = resourceHazard.location?.coordinates?.[1]?.toFixed(5);
+                const locLng = resourceHazard.location?.coordinates?.[0]?.toFixed(5);
+                const formatResourceText = () => {
+                    return [
+                        `SafeRoad AI — Repair Dispatch Checklist`,
+                        `Hazard: ${res.damageType} | Est. Size: ~${res.estimatedSizeCm} cm | Severity: ${res.severity} (${resourceHazard.risk_category || res.severity} Zone) | Risk Score: ${resourceHazard.risk_score ?? 'N/A'}`,
+                        locLat && locLng ? `Location: ${locLat}, ${locLng}` : '',
+                        ``,
+                        `Materials & Quantities:`,
+                        ...res.materials.map((m) => `- ${m}`),
+                        ``,
+                        `Equipment & Tools:`,
+                        ...res.equipment.map((eq) => `- ${eq}`),
+                        ``,
+                        `Required Crew & Est. Duration:`,
+                        ...res.crewAndTime.map((c) => `- ${c}`),
+                        ``,
+                        `Safety & Traffic Control:`,
+                        ...res.safetyGear.map((s) => `- ${s}`),
+                    ].filter((line) => line !== undefined).join('\n');
+                };
+
+                const handleCopyResources = async () => {
+                    try {
+                        await navigator.clipboard.writeText(formatResourceText());
+                        setCopiedResources(true);
+                        setTimeout(() => setCopiedResources(false), 2500);
+                    } catch (err) {
+                        console.warn('Clipboard copy failed:', err);
+                    }
+                };
+
+                return (
+                    <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-[9999] flex items-center justify-center p-4">
+                        <div className="bg-white rounded-2xl overflow-hidden shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col">
+                            <div className="p-5 bg-slate-900 text-white flex items-start justify-between gap-4">
+                                <div>
+                                    <h3 className="text-lg font-extrabold tracking-tight">🛠️ Repair Resource Breakdown</h3>
+                                    <div className="mt-2 flex flex-wrap gap-2 text-xs font-semibold">
+                                        <span className="bg-slate-800 px-2.5 py-1 rounded-md border border-slate-700">{res.damageType}</span>
+                                        <span className="bg-slate-800 px-2.5 py-1 rounded-md border border-slate-700">Est. Size: ~{res.estimatedSizeCm} cm</span>
+                                        <span className={`px-2.5 py-1 rounded-md ${
+                                            res.severity === 'High' ? 'bg-red-600 text-white' :
+                                            res.severity === 'Medium' ? 'bg-amber-500 text-slate-950' :
+                                            'bg-emerald-600 text-white'
+                                        }`}>
+                                            {res.severity} Severity • {resourceHazard.risk_category || res.severity} Zone
+                                        </span>
+                                        <span className="bg-slate-800 px-2.5 py-1 rounded-md border border-slate-700">Risk Score: {resourceHazard.risk_score ?? 'N/A'}</span>
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => setResourceHazard(null)}
+                                    className="text-slate-300 hover:text-white p-1.5 rounded-lg hover:bg-slate-800 cursor-pointer"
+                                >
+                                    <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                                    </svg>
+                                </button>
+                            </div>
+
+                            <div className="p-5 overflow-y-auto grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
+                                <div className="bg-gray-50 border border-gray-200 rounded-xl p-4">
+                                    <h4 className="font-bold text-gray-900 mb-2 uppercase text-xs tracking-wider">📦 Materials & Quantities</h4>
+                                    <ul className="list-disc pl-5 space-y-1.5 text-gray-700 text-xs leading-relaxed">
+                                        {res.materials.map((item, idx) => <li key={idx}>{item}</li>)}
+                                    </ul>
+                                </div>
+                                <div className="bg-gray-50 border border-gray-200 rounded-xl p-4">
+                                    <h4 className="font-bold text-gray-900 mb-2 uppercase text-xs tracking-wider">⚙️ Equipment & Tools</h4>
+                                    <ul className="list-disc pl-5 space-y-1.5 text-gray-700 text-xs leading-relaxed">
+                                        {res.equipment.map((item, idx) => <li key={idx}>{item}</li>)}
+                                    </ul>
+                                </div>
+                                <div className="bg-gray-50 border border-gray-200 rounded-xl p-4">
+                                    <h4 className="font-bold text-gray-900 mb-2 uppercase text-xs tracking-wider">👷 Required Crew & Est. Duration</h4>
+                                    <ul className="list-disc pl-5 space-y-1.5 text-gray-700 text-xs leading-relaxed">
+                                        {res.crewAndTime.map((item, idx) => <li key={idx}>{item}</li>)}
+                                    </ul>
+                                </div>
+                                <div className="bg-gray-50 border border-gray-200 rounded-xl p-4">
+                                    <h4 className="font-bold text-gray-900 mb-2 uppercase text-xs tracking-wider">🚧 Safety & Traffic Control</h4>
+                                    <ul className="list-disc pl-5 space-y-1.5 text-gray-700 text-xs leading-relaxed">
+                                        {res.safetyGear.map((item, idx) => <li key={idx}>{item}</li>)}
+                                    </ul>
+                                </div>
+                            </div>
+
+                            <div className="p-4 bg-gray-50 border-t border-gray-200 flex flex-wrap justify-end gap-3">
+                                <button
+                                    type="button"
+                                    onClick={handleCopyResources}
+                                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold text-sm transition-colors cursor-pointer"
+                                >
+                                    {copiedResources ? '✓ Copied Resource List!' : '📋 Copy Resource List'}
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setResourceHazard(null)}
+                                    className="px-5 py-2 bg-gray-900 hover:bg-gray-800 text-white rounded-lg font-bold text-sm transition-colors cursor-pointer"
+                                >
+                                    Close
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                );
+            })()}
         </div>
     );
 };
