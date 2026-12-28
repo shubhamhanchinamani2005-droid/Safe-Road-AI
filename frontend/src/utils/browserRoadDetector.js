@@ -157,7 +157,10 @@ function analyzeCanvasPixels(img) {
 
   const totalPx = w * h;
   const roiStartY = Math.floor(h * 0.30);
-  const roiPx = (h - roiStartY) * w;
+  // Mask out the bottom ~12% strip (feet/sandals/camera watermarks) for defect & stripe morphology
+  const roiEndY = Math.max(roiStartY + 8, Math.floor(h * 0.88));
+  const roiH = roiEndY - roiStartY;
+  const roiPx = roiH * w;
 
   let earthTonePx = 0;
   let greenPx = 0;
@@ -195,21 +198,22 @@ function analyzeCanvasPixels(img) {
         earthTonePx++;
       }
 
-      // High-contrast man-made roadside marker/signboard colors (white, red, yellow)
+      // High-contrast man-made roadside marker/signboard colors (white, red, blue, yellow)
       const isMarkerWhite = lum > 200 && sat < 45 && delta < 35;
       const isMarkerRed = r > 150 && g < 90 && b < 90;
+      const isMarkerBlue = b > r + 35 && b > g + 10 && sat > 70 && lum > 60;
       const isMarkerYellow = r > 150 && g > 130 && b < 90 && (r - b) > 45;
-      if (y < Math.floor(h * 0.85) && (isMarkerWhite || isMarkerRed || isMarkerYellow)) {
+      if (y < Math.floor(h * 0.85) && (isMarkerWhite || isMarkerRed || isMarkerBlue || isMarkerYellow)) {
         fullMarkerMask[pFull] = 1;
       }
 
-      if (y >= roiStartY) {
+      if (y >= roiStartY && y < roiEndY) {
         roiLums[roiIdx] = Math.round(lum);
         if (sat < 75 && lum > 15 && lum < 205 && delta < 45) {
           roiGreyMask[roiIdx] = 1;
         }
-        const isBrightWhite = lum > 175 && sat < 50 && delta < 35;
-        const isYellowLine = r > 140 && g > 120 && b < 105 && (r - b) > 40;
+        const isBrightWhite = lum >= 165 && sat < 55 && delta < 38;
+        const isYellowLine = lum >= 165 && r > 135 && g > 115 && b < 110 && (r - b) > 35;
         if (isBrightWhite) whitePaintRoiPx++;
         if (isYellowLine) yellowPaintRoiPx++;
         if (isBrightWhite || isYellowLine) roiPaintMask[roiIdx] = 1;
@@ -229,7 +233,6 @@ function analyzeCanvasPixels(img) {
   let edgePx = 0;
   let defectCount = 0;
   let paintStripePx = 0;
-  const roiH = h - roiStartY;
   const defectMask = new Uint8Array(roiPx);
 
   for (let y = 1; y < roiH - 1; y++) {
@@ -333,6 +336,60 @@ function analyzeCanvasPixels(img) {
     }
   }
 
+  // Connected-component band morphology on roiPaintMask (for Faded Lane Markings)
+  const paintVisited = new Uint8Array(roiPx);
+  let paintLargestArea = 0;
+  let paintAspectRatio = 1;
+  let paintBrokenRatio = 0;
+
+  for (let start = 0; start < roiPx; start++) {
+    if (roiPaintMask[start] !== 1 || paintVisited[start] === 1) continue;
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    paintVisited[start] = 1;
+
+    let pArea = 0;
+    let pMinX = w;
+    let pMaxX = 0;
+    let pMinY = roiH;
+    let pMaxY = 0;
+
+    while (head < tail) {
+      const curr = queue[head++];
+      pArea++;
+      const cy = Math.floor(curr / w);
+      const cx = curr - cy * w;
+      if (cx < pMinX) pMinX = cx;
+      if (cx > pMaxX) pMaxX = cx;
+      if (cy < pMinY) pMinY = cy;
+      if (cy > pMaxY) pMaxY = cy;
+
+      const nbs = [
+        cx > 0 ? curr - 1 : -1,
+        cx < w - 1 ? curr + 1 : -1,
+        cy > 0 ? curr - w : -1,
+        cy < roiH - 1 ? curr + w : -1,
+      ];
+      for (let i = 0; i < 4; i++) {
+        const nb = nbs[i];
+        if (nb >= 0 && roiPaintMask[nb] === 1 && paintVisited[nb] === 0) {
+          paintVisited[nb] = 1;
+          queue[tail++] = nb;
+        }
+      }
+    }
+
+    if (pArea >= 10 && pArea > paintLargestArea) {
+      paintLargestArea = pArea;
+      const pW = pMaxX - pMinX + 1;
+      const pH = pMaxY - pMinY + 1;
+      paintAspectRatio = Math.max(pW / Math.max(1, pH), pH / Math.max(1, pW));
+      const pFill = pArea / Math.max(1, pW * pH);
+      paintBrokenRatio = Math.max(0, Math.min(1, 1 - pFill));
+    }
+  }
+
   // Count vertically aligned marker/post pixels
   let verticalMarkerPx = 0;
   const markerLimitY = Math.floor(h * 0.85);
@@ -360,6 +417,8 @@ function analyzeCanvasPixels(img) {
     smoothGreyRatio: smoothGreyRoiPx / Math.max(1, roiPx),
     paintRatio: (whitePaintRoiPx + yellowPaintRoiPx) / Math.max(1, roiPx),
     paintStripeRatio: paintStripePx / Math.max(1, roiPx),
+    paintAspectRatio,
+    paintBrokenRatio,
     darkCavityRatio: darkCavityPx / Math.max(1, roiPx),
     crackDensity: edgePx / Math.max(1, roiPx),
     defectCoverageRatio: defectCount / Math.max(1, roiPx),
@@ -564,11 +623,12 @@ export async function analyzeRoadImageInBrowser(imageFile) {
 
   const hasRoadsideContext =
     px.asphaltRatio >= 0.12 && (px.greenRatio + px.earthToneRatio) >= 0.25;
+  const hasRoadsideBackground =
+    px.blueRatio >= 0.04 || px.greenRatio >= 0.05 || px.earthToneRatio >= 0.15;
 
   // Strict outdoor context validation for Broken Sign
   if (bestType === 'Broken Sign') {
-    const hasOutdoorContext =
-      hasRoadsideContext || px.blueRatio >= 0.04 || px.greenRatio >= 0.05 || px.asphaltRatio >= 0.12;
+    const hasOutdoorContext = hasRoadsideContext || hasRoadsideBackground || px.asphaltRatio >= 0.12;
     if (!hasOutdoorContext) {
       const reason = 'Non-road / indoor scene detected — please upload an outdoor photo of a damaged road or street sign';
       return {
@@ -598,49 +658,51 @@ export async function analyzeRoadImageInBrowser(imageFile) {
     };
   }
 
-  // Roadside reflector posts / signboards on narrower asphalt + soil/grass
-  if (
-    hasRoadsideContext &&
-    px.verticalMarkerRatio >= 0.015 &&
-    px.defectCoverageRatio < 0.10 &&
-    (probsMap['Pothole'] || 0) < 0.55 &&
-    (probsMap['Cracked Road'] || 0) < 0.55
-  ) {
-    bestType = 'Broken Sign';
-    bestProb = Math.max(probsMap['Broken Sign'] || 0, 0.62);
-  }
-
-  // Spatial morphology classification: Pothole (circular/basin) vs Cracked Road (elongated/linear)
-  const isBasinShape =
-    hasPotholeCue ||
-    (px.largestFillRatio >= 0.36 && Math.min(px.largestBboxW, px.largestBboxH) >= px.roiW * 0.10) ||
-    (px.largestCompactness >= 0.12 && px.darkCavityRatio >= 0.06);
+  // Morphology helpers for 4-class order
+  const isPaintedLaneBand =
+    px.asphaltRatio >= 0.60 &&
+    px.paintAspectRatio >= 2.5 &&
+    px.paintStripeRatio >= 0.010 &&
+    px.darkCavityRatio < 0.14;
   const isLinearFracture =
     px.largestAspectRatio >= 2.4 ||
-    (px.largestFillRatio < 0.34 && px.crackDensity >= 0.04);
+    (px.largestFillRatio < 0.38 && px.crackDensity >= 0.04);
+  const isBasinShape =
+    (hasPotholeCue && !isLinearFracture) ||
+    (px.largestFillRatio >= 0.36 && px.largestAspectRatio < 2.4 && Math.min(px.largestBboxW, px.largestBboxH) >= px.roiW * 0.08) ||
+    (px.largestCompactness >= 0.12 && px.darkCavityRatio >= 0.06 && !isLinearFracture);
 
   let morphologyBonus = 0;
 
-  // Do NOT allow Faded Lane Markings on bare asphalt or dark cracks without painted lane stripe geometry
-  if (bestType === 'Faded Lane Markings' && !hasPaintedStripe) {
-    const potholeScore = (probsMap['Pothole'] || 0) + (isBasinShape ? 0.25 : 0);
-    const crackScore = (probsMap['Cracked Road'] || 0) + (isLinearFracture ? 0.25 : 0);
-    if (potholeScore >= crackScore && (isBasinShape || px.darkCavityRatio >= 0.04)) {
+  // Ordered 4-class classification:
+  // 1st Check — Broken Sign: side-of-road/upright view (asphaltRatio < 0.55 + roadside background) with vertical pole/sign geometry
+  if (px.asphaltRatio < 0.55 && hasRoadsideBackground && px.verticalMarkerRatio >= 0.015) {
+    bestType = 'Broken Sign';
+    bestProb = Math.max(probsMap['Broken Sign'] || 0, 0.62);
+    morphologyBonus = 0.08;
+  } else if (isPaintedLaneBand) {
+    // 2nd Check — Faded Lane Markings: asphalt >= 0.60 with elongated bright white/yellow band (aspect >= 2.5)
+    bestType = 'Faded Lane Markings';
+    bestProb = Math.max(probsMap['Faded Lane Markings'] || 0, 0.60);
+    morphologyBonus = 0.10;
+  } else if (px.asphaltRatio >= 0.60 && isLinearFracture && !isBasinShape) {
+    // 3rd Check — Cracked Road: thin, elongated or branching dark fractures
+    bestType = 'Cracked Road';
+    bestProb = Math.max(probsMap['Cracked Road'] || 0, 0.58);
+    morphologyBonus = 0.10;
+  } else if (isBasinShape) {
+    // 4th Check — Pothole: compact, relatively filled dark depression surrounded by lighter asphalt
+    bestType = 'Pothole';
+    bestProb = Math.max(probsMap['Pothole'] || 0, 0.58);
+    morphologyBonus = 0.10;
+  } else if (bestType === 'Faded Lane Markings' && !hasPaintedStripe) {
+    // Do NOT leave bare asphalt or dark cracks as Faded Lane Markings without painted stripe geometry
+    if (px.darkCavityRatio >= 0.05 && !isLinearFracture) {
       bestType = 'Pothole';
-      bestProb = Math.max(probsMap['Pothole'] || 0, 0.58);
-      morphologyBonus = 0.12;
+      bestProb = Math.max(probsMap['Pothole'] || 0, 0.56);
     } else {
       bestType = 'Cracked Road';
-      bestProb = Math.max(probsMap['Cracked Road'] || 0, 0.58);
-      morphologyBonus = 0.12;
-    }
-  } else if (bestType === 'Pothole' || bestType === 'Cracked Road') {
-    if (isBasinShape && !isLinearFracture && (probsMap['Pothole'] || 0) >= 0.15) {
-      bestType = 'Pothole';
-      morphologyBonus = 0.10;
-    } else if (isLinearFracture && !hasPotholeCue && (probsMap['Cracked Road'] || 0) >= 0.15) {
-      bestType = 'Cracked Road';
-      morphologyBonus = 0.10;
+      bestProb = Math.max(probsMap['Cracked Road'] || 0, 0.56);
     }
   }
 
@@ -657,19 +719,18 @@ export async function analyzeRoadImageInBrowser(imageFile) {
       severity = 'Low';
     }
   } else if (bestType === 'Cracked Road') {
-    if (estimatedSizeCm >= 75 || (px.defectCoverageRatio >= 0.14 && px.crackDensity >= 0.08)) {
+    if (estimatedSizeCm >= 85 || (px.defectCoverageRatio >= 0.16 && px.crackDensity >= 0.09)) {
       severity = 'High';
-    } else if (px.defectCoverageRatio >= 0.05 || estimatedSizeCm >= 40) {
-      severity = 'Medium';
     } else {
-      severity = 'Low';
+      severity = 'Medium';
     }
   } else if (bestType === 'Broken Sign') {
     estimatedSizeCm = 75.0;
     severity = bestProb >= 0.80 ? 'High' : 'Medium';
   } else {
+    // Faded Lane Markings: do NOT pass bright paint pixels to pothole sizing
     estimatedSizeCm = Number(Math.max(30, (1 - Math.min(px.paintStripeRatio * 10, 0.8)) * 120).toFixed(1));
-    severity = 'Low';
+    severity = (px.paintBrokenRatio >= 0.45 || px.paintStripeRatio < 0.022) ? 'Medium' : 'Low';
   }
 
   const confidence = Number(Math.min(Math.max(bestProb + morphologyBonus, 0.55), 0.98).toFixed(2));
