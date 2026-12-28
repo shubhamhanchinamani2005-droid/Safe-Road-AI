@@ -17,22 +17,15 @@ function isValidGpsCoord(latVal, lngVal) {
 }
 
 function toDecimalDegrees(coord, ref) {
-    const refChar = typeof ref === 'string'
-        ? ref.trim().charAt(0).toUpperCase()
-        : Array.isArray(ref) && typeof ref[0] === 'string'
-            ? ref[0].trim().charAt(0).toUpperCase()
-            : '';
-
     if (typeof coord === 'number' && Number.isFinite(coord)) {
-        const sign = (refChar === 'S' || refChar === 'W') ? -1 : 1;
+        const sign = (ref === 'S' || ref === 'W') ? -1 : 1;
         return Math.abs(coord) * sign;
     }
-    if (Array.isArray(coord) || ArrayBuffer.isView(coord)) {
-        const parts = Array.from(coord).map(Number);
-        if (parts.length >= 3 && parts.slice(0, 3).every(Number.isFinite)) {
-            const [d, m, s] = parts;
+    if (Array.isArray(coord) && coord.length >= 3) {
+        const [d, m, s] = coord.map(Number);
+        if ([d, m, s].every(Number.isFinite)) {
             const val = Math.abs(d) + m / 60 + s / 3600;
-            const sign = (refChar === 'S' || refChar === 'W' || d < 0) ? -1 : 1;
+            const sign = (ref === 'S' || ref === 'W' || d < 0) ? -1 : 1;
             return val * sign;
         }
     }
@@ -44,71 +37,34 @@ async function extractPhotoGpsFromBuffer(file) {
     try {
         buffer = await file.arrayBuffer();
     } catch (err) {
-        console.log('EXIF debug: Failed to read full file ArrayBuffer:', {
-            name: file?.name,
-            size: file?.size,
-            error: err?.message || String(err),
-        });
+        console.warn('Failed to read file ArrayBuffer:', err);
         return null;
     }
 
-    let gpsRes = null;
-    let gpsErr = null;
     try {
-        gpsRes = await exifr.gps(buffer);
-        if (gpsRes && isValidGpsCoord(gpsRes.latitude, gpsRes.longitude)) {
-            console.log('EXIF debug: Extracted GPS via exifr.gps(fullBuffer):', {
-                name: file?.name,
-                sizeBytes: buffer.byteLength,
-                latitude: gpsRes.latitude,
-                longitude: gpsRes.longitude,
-            });
-            return { latitude: gpsRes.latitude, longitude: gpsRes.longitude };
+        const gps = await exifr.gps(buffer);
+        if (gps && isValidGpsCoord(gps.latitude, gps.longitude)) {
+            return { latitude: gps.latitude, longitude: gps.longitude };
         }
     } catch (err) {
-        gpsErr = err?.message || String(err);
+        console.warn('exifr.gps(buffer) failed, trying exifr.parse:', err);
     }
 
-    let parsed = null;
-    let parseErr = null;
     try {
-        parsed = await exifr.parse(buffer, { gps: true, exif: true, tiff: true, ifd0: true, chunked: false });
+        const parsed = await exifr.parse(buffer, { gps: true, exif: true });
         if (parsed) {
             if (isValidGpsCoord(parsed.latitude, parsed.longitude)) {
-                console.log('EXIF debug: Extracted GPS via exifr.parse(fullBuffer):', {
-                    name: file?.name,
-                    sizeBytes: buffer.byteLength,
-                    latitude: parsed.latitude,
-                    longitude: parsed.longitude,
-                });
                 return { latitude: parsed.latitude, longitude: parsed.longitude };
             }
             const latVal = toDecimalDegrees(parsed.GPSLatitude, parsed.GPSLatitudeRef);
             const lngVal = toDecimalDegrees(parsed.GPSLongitude, parsed.GPSLongitudeRef);
             if (isValidGpsCoord(latVal, lngVal)) {
-                console.log('EXIF debug: Converted DMS GPS tags via exifr.parse(fullBuffer):', {
-                    name: file?.name,
-                    sizeBytes: buffer.byteLength,
-                    latitude: latVal,
-                    longitude: lngVal,
-                });
                 return { latitude: latVal, longitude: lngVal };
             }
         }
     } catch (err) {
-        parseErr = err?.message || String(err);
+        console.warn('exifr.parse(buffer) fallback failed:', err);
     }
-
-    console.log('EXIF debug:', {
-        name: file?.name,
-        type: file?.type,
-        sizeBytes: buffer.byteLength,
-        hasAnyExifTags: Boolean(parsed && Object.keys(parsed).length > 0),
-        tagKeys: parsed ? Object.keys(parsed) : [],
-        gpsResult: gpsRes,
-        gpsError: gpsErr,
-        parseError: parseErr,
-    });
 
     return null;
 }
@@ -222,9 +178,10 @@ const ReportHazard = ({ userLocation, reports }) => {
             setDamageType('Pothole');
             setSeverity('Medium');
 
-            // 1. Extract GPS coordinates from full ArrayBuffer EXIF metadata, with Live Device GPS fallback
+            // 1. Extract GPS coordinates from raw ArrayBuffer EXIF metadata (strictly no NaN or live-GPS fallback)
             const gps = await extractPhotoGpsFromBuffer(file);
             if (gps && isValidGpsCoord(gps.latitude, gps.longitude)) {
+                console.log("EXIF GPS Metadata extracted:", gps);
                 setLat(gps.latitude);
                 setLng(gps.longitude);
                 setImageExifLoc({
@@ -234,39 +191,8 @@ const ReportHazard = ({ userLocation, reports }) => {
                 });
                 setLocationMode('Photo Metadata');
             } else {
-                let liveLat = deviceLat ?? userLocation?.lat ?? null;
-                let liveLng = deviceLng ?? userLocation?.lng ?? null;
-
-                if ((liveLat === null || liveLng === null) && navigator.geolocation) {
-                    try {
-                        const pos = await new Promise((resolve, reject) => {
-                            navigator.geolocation.getCurrentPosition(resolve, reject, {
-                                enableHighAccuracy: true,
-                                timeout: 5000,
-                                maximumAge: 15000
-                            });
-                        });
-                        liveLat = Number(pos.coords.latitude);
-                        liveLng = Number(pos.coords.longitude);
-                    } catch (geoErr) {
-                        console.warn('Live GPS fallback unavailable:', geoErr);
-                    }
-                }
-
-                if (isValidGpsCoord(liveLat, liveLng)) {
-                    setDeviceLat(liveLat);
-                    setDeviceLng(liveLng);
-                    setLat(liveLat);
-                    setLng(liveLng);
-                    setLocationMode('Live Tracking');
-                    setImageExifLoc({
-                        status: 'LiveFallback',
-                        lat: liveLat.toFixed(6),
-                        lng: liveLng.toFixed(6)
-                    });
-                } else {
-                    setImageExifLoc({ status: 'None' });
-                }
+                console.log("No valid GPS coordinates found in image EXIF.");
+                setImageExifLoc({ status: 'None' });
             }
 
             // 2. Perform Instant AI Road Damage Verification
@@ -330,37 +256,31 @@ const ReportHazard = ({ userLocation, reports }) => {
             return;
         }
 
-        // --- LOCATION & PROXIMITY VALIDATIONS ---
-        const effectiveDeviceLat = deviceLat ?? userLocation?.lat ?? null;
-        const effectiveDeviceLng = deviceLng ?? userLocation?.lng ?? null;
+        // --- STRICT MODE VALIDATIONS ---
 
-        // 1. Require either Photo EXIF GPS or Live Device GPS fallback
-        const hasVerifiedExif = imageExifLoc?.status === 'Verified';
-        const hasLiveFallback = imageExifLoc?.status === 'LiveFallback';
-        if (!hasVerifiedExif && !hasLiveFallback) {
-            alert("❌ LOCATION REQUIRED: No GPS Metadata Found in photo and Live Device GPS is unavailable.\n\nPlease enable Location/GPS on your device and allow browser location access.");
+        // 1. Photo EXIF GPS Metadata is strictly required so the hazard's true location cannot be spoofed
+        if (imageExifLoc?.status !== 'Verified') {
+            alert("❌ STRICT MODE REJECTION: The uploaded photo does not contain GPS Metadata.\n\nTo fix this on Android:\n• Enable Location/GPS tags in your Camera app.\n• When uploading, choose Files / Browse -> Internal Storage -> DCIM -> Camera (Android's Photos tab strips GPS metadata).");
             return;
         }
 
-        // 2. Live Device GPS is required for 500m proximity verification
-        if (effectiveDeviceLat === null || effectiveDeviceLng === null) {
+        // 2. Live Device GPS is ALWAYS required so we can verify you are physically within 500m of the hazard
+        if (deviceLat === null || deviceLng === null) {
             alert("❌ LOCATION REQUIRED: Your device's live GPS location could not be determined.\n\nPlease enable Location/GPS on your device and allow browser location access so we can verify you are within 500m of the hazard.");
             return;
         }
 
-        // 3. 500m Proximity Check when Photo EXIF GPS is used
-        const hazardLat = hasVerifiedExif ? Number(imageExifLoc.lat) : effectiveDeviceLat;
-        const hazardLng = hasVerifiedExif ? Number(imageExifLoc.lng) : effectiveDeviceLng;
+        // 3. 500m Proximity Check: User must be physically within 500m of the photo's GPS location
+        const hazardLat = Number(imageExifLoc.lat);
+        const hazardLng = Number(imageExifLoc.lng);
         if (!isValidGpsCoord(hazardLat, hazardLng)) {
-            alert("❌ STRICT MODE REJECTION: Invalid GPS coordinates. Please re-upload your photo or enable live GPS.");
+            alert("❌ STRICT MODE REJECTION: Invalid GPS Metadata in photo. Please upload an original geotagged road photo.");
             return;
         }
-        if (hasVerifiedExif) {
-            const distKm = getDistanceFromLatLonInKm(effectiveDeviceLat, effectiveDeviceLng, hazardLat, hazardLng);
-            if (distKm > 0.5) {
-                alert(`❌ PROXIMITY CHECK FAILED: You must be within 500m of the reported hazard to submit a report.\n\nYour current distance from the hazard location: ${(distKm * 1000).toFixed(0)}m.\n\nPlease take the photo on-site and submit from within the 500m hazard zone.`);
-                return;
-            }
+        const distKm = getDistanceFromLatLonInKm(deviceLat, deviceLng, hazardLat, hazardLng);
+        if (distKm > 0.5) {
+            alert(`❌ PROXIMITY CHECK FAILED: You must be within 500m of the reported hazard to submit a report.\n\nYour current distance from the hazard location: ${(distKm * 1000).toFixed(0)}m.\n\nPlease take the photo on-site and submit from within the 500m hazard zone.`);
+            return;
         }
 
         // 3. STRICT AI ROAD DAMAGE VERIFICATION
@@ -382,8 +302,8 @@ const ReportHazard = ({ userLocation, reports }) => {
             const payload = {
                 lat: hazardLat,
                 lng: hazardLng,
-                deviceLat: effectiveDeviceLat,
-                deviceLng: effectiveDeviceLng,
+                deviceLat,
+                deviceLng,
                 image_url: compressedImage,
                 damage_type: damageType,
                 severity,
@@ -479,12 +399,14 @@ const ReportHazard = ({ userLocation, reports }) => {
                                 <div className={`mt-2 mr-2 text-[11px] font-bold uppercase tracking-wider px-2.5 py-1 rounded inline-block ${
                                     imageExifLoc.status === 'Verified'
                                         ? 'bg-green-100 text-green-700 border border-green-200'
-                                        : 'bg-amber-100 text-amber-700 border border-amber-200'
+                                        : imageExifLoc.status === 'LiveFallback'
+                                            ? 'bg-blue-100 text-blue-700 border border-blue-200'
+                                            : 'bg-amber-100 text-amber-700 border border-amber-200'
                                     }`}>
                                     {imageExifLoc.status === 'Verified'
                                         ? `✓ GPS Authenticated (${imageExifLoc.lat}, ${imageExifLoc.lng})`
                                         : imageExifLoc.status === 'LiveFallback'
-                                            ? `⚠ Using Live Device GPS (no EXIF in file) — ${imageExifLoc.lat}, ${imageExifLoc.lng}`
+                                            ? `✓ Live Device GPS Used (${imageExifLoc.lat}, ${imageExifLoc.lng})`
                                             : '⚠ No GPS Metadata Found'}
                                 </div>
                             )}
